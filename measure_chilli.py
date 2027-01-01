@@ -8,7 +8,7 @@ import numpy as np
 from skimage.morphology import skeletonize
 
 
-print("measure_chilli.py: version 5 (29 Dec)")   # shows which file is being used
+print("measure_fruit.py: version 7 (1 Jan)")   # shows which file is being used
 
 
 def full_outline(img, mask):
@@ -32,22 +32,25 @@ def full_outline(img, mask):
     return filled & limit
 
 
+VERSION = 7
+
+
 def remove_stalk(img, mask):
     """Cut off a long thin stalk. A stalk is a part that is not red, is narrower than
     7.75 mm and is longer than 1 cm. The green cap is wider, so it stays."""
     b, g, r = (c.astype(int) for c in cv2.split(cv2.medianBlur(img, 5)))
-    red = ((mask > 0) & (r - g > 25) & (r * 10 > g * 14)).astype(np.uint8) * 255
+    red = ((mask > 0) & (r - g > 25) & (r > 2 * g)).astype(np.uint8) * 255
     if cv2.countNonZero(red) < 0.5 * cv2.countNonZero(mask):
         return mask                       # not a red chilli: leave the outline alone
     disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
     thin = cv2.subtract(mask, cv2.morphologyEx(mask, cv2.MORPH_OPEN, disc))
-    thin = cv2.subtract(thin, red)
     n, labels = cv2.connectedComponents(thin)
     out = mask.copy()
     for i in range(1, n):
-        points = np.argwhere(labels == i).astype(np.float32)
-        if max(cv2.minAreaRect(points)[1]) > 40:
-            out[labels == i] = 0
+        part = labels == i
+        long_enough = max(cv2.minAreaRect(np.argwhere(part).astype(np.float32))[1]) > 40
+        if long_enough and (red[part] > 0).mean() < 0.5:     # the thin red tip stays
+            out[part] = 0
     return out
 
 
@@ -68,6 +71,11 @@ def segment(img, thresh, find_cap=True):
     green = wide & (g_ >= r_) & (g_ - b_ > 7) & (sat > 0.3)    # dark green cap
     not_blue = b_ < np.maximum(g_, r_)        # dark squares can look navy blue
     mask = (core | ((cap | green) & not_blue & find_cap)).astype(np.uint8) * 255
+    if find_cap:
+        # In warm light the black squares look maroon. They are dull and more blue than
+        # green; chilli skin is strongly coloured and the cap is more green than blue.
+        maroon = (sat < 0.6) & (b_ >= g_ - 3) & (top < 130)
+        mask[maroon] = 0
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     mask = cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k)
     # keep only shapes that contain some strongly coloured fruit
