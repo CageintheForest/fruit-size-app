@@ -1,6 +1,5 @@
 # Fruit size app: press Run in VS Code, then open the printed address on your iPhone.
-# Keep this file in the same folder as rectify.py and measure_chilli.py.
-import csv
+# Keep this file in the same folder as rectify.py, measure_fruit.py and measure_height.py.
 import os
 import socket
 import subprocess
@@ -41,83 +40,172 @@ if not runtime.exists():  # started with the Run button
                 "--browser.gatherUsageStats", "false"]
     sys.exit(cli.main())
 
-import cv2
 import pandas as pd
 
-import measure_chilli
-import rectify
+import measure_fruit
+import measure_height
 
-RESULTS = Path(__file__).resolve().parent / "app_results.csv"
+RESULTS = Path(__file__).resolve().parent / "app_results_3d.csv"
 
 
-@st.cache_data(show_spinner="Measuring, please wait...")
-def analyse(photo_bytes, kind):
-    """Return (length_cm or None, width_cm, outline picture) before height correction."""
-    start = os.getcwd()
+@st.cache_data(show_spinner="Measuring, please wait (up to a minute)...")
+def analyse(photo_bytes, kind, method):
+    """method: 'two' (top + tilted), 'top' or 'tilted'. photo_bytes is a tuple of photos."""
     with tempfile.TemporaryDirectory() as folder:
-        os.chdir(folder)  # rectify.py saves its picture in the current folder
-        try:
-            Path("photo.jpg").write_bytes(photo_bytes)
-            rectify.main("photo.jpg")
-            img = cv2.imread("photo_rectified.png")
-        finally:
-            os.chdir(start)
-    mask, contour = measure_chilli.segment(img, 25, find_cap=kind == "Chilli")
-    if kind == "Chilli":
-        length, width = measure_chilli.measure(mask, contour, "chilli")
-        length = float(length) / rectify.PX_PER_CM
-    else:  # stem end faces the camera, so tomato length cannot be seen
-        length, width = None, max(cv2.minAreaRect(contour)[1])
-    cv2.drawContours(img, [contour], -1, (255, 0, 255), 3)
-    return length, float(width) / rectify.PX_PER_CM, cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        files = []
+        for i, data in enumerate(photo_bytes):
+            files.append(Path(folder, f"photo{i}.jpg"))
+            files[-1].write_bytes(data)
+        if method == "two":
+            return measure_height.measure(files[0], files[1], kind)
+        if method == "top":
+            return measure_height.measure_top(files[0], kind)
+        return measure_height.measure_tilted(files[0], kind)
 
 
-st.title("Fruit size measurement")
-kind = st.radio("Fruit", ["Chilli", "Tomato"], horizontal=True)
-sample = st.text_input("Sample name", placeholder="e.g. Chilli A")
-fruit = st.number_input("Fruit height above the board (cm)", 0.1, 20.0, value=None)
-camera = st.number_input("Camera height above the board (cm)", 10.0, 100.0, value=None)
-photo = st.file_uploader("Take or choose a photo", type=["jpg", "jpeg", "png"])
+@st.cache_data(show_spinner="Reading the photos...")
+def straightness(photo_bytes):
+    with tempfile.TemporaryDirectory() as folder:
+        photo = Path(folder, "photo.jpg")
+        photo.write_bytes(photo_bytes)
+        return measure_height.straightness(photo)
 
-if not photo:
-    st.info("Hold the phone straight above the board, with the whole fruit on it.")
-elif fruit is None or camera is None:
-    st.warning("Type the fruit height and camera height above.")
-else:
+
+def show(result, method, kind):
+    a, b, c = st.columns(3)
+    for box, label, key in ((a, "↕️ Length", "length"), (b, "↔️ Width", "width"),
+                            (c, "⬆️ Height (approx.)", "height")):
+        value = result[key]
+        box.metric(label, "—" if value is None else f"{value:.1f} cm", border=True)
+    if method == "top":
+        st.caption("Photo from above: height cannot be seen. " +
+                   ("For tomato, only the width is given. " if kind == "Tomato" else "") +
+                   "Add a tilted photo to get all three.")
+    elif method == "tilted":
+        st.caption("One tilted photo: the fruit is assumed to be round, so height is taken "
+                   "as equal to width.")
+    if kind == "Chilli" and result["height"] is not None:
+        st.caption("⚠️ Chilli height is only a rough estimate and has not been validated.")
+
+
+def save(rows):
+    table = pd.DataFrame(rows)
+    if RESULTS.exists():
+        table = pd.concat([pd.read_csv(RESULTS), table], ignore_index=True)
     try:
-        length, width, picture = analyse(photo.getvalue(), kind)
-    except (Exception, SystemExit) as error:
-        st.error(f"Could not measure this photo: {error}")
-        st.stop()
-    factor = (camera - fruit / 2) / camera  # height correction
-    if length is not None:
-        length *= factor
-        st.metric("Length", f"{length:.2f} cm")
-    st.metric("Maximum width", f"{width * factor:.2f} cm")
-    st.image(picture, caption="Check that the pink line follows the fruit edge")
+        table.to_csv(RESULTS, index=False)
+        st.success("Saved. See the list below.")
+    except PermissionError:
+        st.error("Close app_results_3d.csv in Excel, then press Save again.")
 
-    if st.button("Save result"):
-        row = {
-            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "sample": sample,
-            "fruit": kind,
-            "length_cm": "" if length is None else round(length, 2),
-            "width_cm": round(width * factor, 2),
-            "fruit_height_cm": fruit,
-            "camera_height_cm": camera,
-        }
-        new = not RESULTS.exists()
-        try:
-            with open(RESULTS, "a", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=row)
-                if new:
-                    writer.writeheader()
-                writer.writerow(row)
-            st.success("Saved")
-        except PermissionError:
-            st.error("Close app_results.csv in Excel, then press Save again.")
+
+st.set_page_config(page_title="Fruit size", page_icon="🍅")
+st.title("🍅 Fruit size measurement 🌶️")
+st.write("Measure a chilli or tomato from **one photo**. Two photos give a better result.")
+
+# a new number gives an empty upload box and an empty sample name
+round_no = st.session_state.setdefault("round", 0)
+
+with st.expander("📖 How to take photos"):
+    st.markdown("""
+**Before you start**
+- Remove the stalk.
+- Lay the fruit on the checkerboard. Tomatoes lie on their side.
+- Use **1x zoom**, good light, and keep the whole board in the photo.
+
+| Your photo | What you get |
+|---|---|
+| From straight above | Chilli: length and width. Tomato: width |
+| Tilted, from the long side of the fruit | Length, width and height |
+| Both (same fruit, not moved) | Length, width and height, most reliable |
+
+**From above:** hold the board upright, fruit pointing towards a short edge.
+
+**Tilted:** the fruit should lie **sideways across the photo**. Tilt the phone about half way
+between flat and straight above.
+""")
+
+st.subheader("Step 1: Choose the fruit")
+kind = st.radio("Fruit", ["Chilli", "Tomato"], horizontal=True, label_visibility="collapsed",
+                format_func=lambda k: ("🌶️ " if k == "Chilli" else "🍅 ") + k)
+sample = st.text_input("Sample name (optional)", placeholder=f"e.g. {kind} A",
+                       key=f"name{round_no}")
+
+st.subheader("Step 2: Add one or more photos")
+photos = st.file_uploader("📷 Photos from above or tilted", type=["jpg", "jpeg", "png"],
+                          accept_multiple_files=True, key=f"photos{round_no}")
+
+st.subheader("Step 3: Results")
+if not photos:
+    st.info("Add a photo to see the measurements.")
+
+views = []                                  # (photo, 'top' or 'tilted')
+for photo in photos:
+    try:
+        down = straightness(photo.getvalue())
+    except (Exception, SystemExit) as error:
+        st.error(f"**{photo.name}**: the checkerboard could not be read. Check that it is "
+                 "visible, sharp and evenly lit, then take the photo again.")
+        st.caption(f"Details: {error}")
+        continue
+    views.append((photo, "top" if down >= 0.94 else "tilted"))
+
+# one top photo and one tilted photo of the same fruit are combined
+jobs = [([photo], method) for photo, method in views]
+if len(photos) == 2 and sorted(method for _, method in views) == ["tilted", "top"]:
+    if not st.checkbox("These photos show two different fruits", key=f"two{round_no}"):
+        ordered = sorted(views, key=lambda v: v[1] != "top")
+        jobs = [([ordered[0][0], ordered[1][0]], "two")]
+
+rows = []
+for number, (files, method) in enumerate(jobs, 1):
+    if len(jobs) > 1:
+        st.markdown(f"#### Photo {number}: {files[0].name}")
+    try:
+        result = analyse(tuple(f.getvalue() for f in files), kind.lower(), method)
+    except (Exception, SystemExit) as error:
+        st.error("Sorry, this could not be measured. Check that the whole board and fruit "
+                 "are visible and the photo is sharp, then try again.")
+        st.caption(f"Details: {error}")
+        continue
+    show(result, method, kind)
+    with st.expander("🔍 Check what was measured", expanded=len(jobs) == 1):
+        st.write("The pink line should follow the edge of the fruit. "
+                 "If it does not, take the photo again.")
+        if method == "two":
+            x, y = st.columns(2)
+            x.image(result["top_picture"], caption="Top")
+            y.image(result["side_picture"], caption="Tilted")
+        else:
+            st.image(result["picture"], width=350)
+    name = sample if len(jobs) == 1 or not sample else f"{sample} {number}"
+    rows.append({
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "sample": name,
+        "fruit": kind,
+        "length_cm": None if result["length"] is None else round(result["length"], 2),
+        "width_cm": round(result["width"], 2),
+        "height_cm": None if result["height"] is None else round(result["height"], 2),
+        "camera_height_cm": round(result["camera"], 1),
+        "method": {"two": "two photos", "top": "one photo, above",
+                   "tilted": "one photo, tilted"}[method],
+    })
+
+if rows and st.button("💾 Save result", type="primary", width="stretch"):
+    save(rows)
+
+if st.button("🔄 Measure another fruit", width="stretch"):
+    st.session_state["round"] += 1
+    st.rerun()
 
 if RESULTS.exists():
-    st.subheader("Saved results")
-    st.dataframe(pd.read_csv(RESULTS), hide_index=True)
-    st.download_button("Download results", RESULTS.read_bytes(), "app_results.csv", "text/csv")
+    st.divider()
+    st.subheader("📋 Saved results")
+    table = pd.read_csv(RESULTS).rename(columns={
+        "time": "Time", "sample": "Sample", "fruit": "Fruit", "length_cm": "Length (cm)",
+        "width_cm": "Width (cm)", "height_cm": "Height (cm)",
+        "camera_height_cm": "Camera height (cm)", "method": "Photos used"})
+    st.dataframe(table, hide_index=True)
+    st.download_button("⬇️ Download results", RESULTS.read_bytes(), "app_results_3d.csv",
+                       "text/csv")
+st.caption(f"Measuring code version: {getattr(measure_fruit, 'VERSION', 'OLD - replace measure_fruit.py')}")
